@@ -22,7 +22,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -164,6 +164,19 @@ def fmt_big(n):
     return f"{n}"
 
 
+def hbar(value, max_value, width=40):
+    """Horizontal Unicode bar with 1/8-block sub-resolution."""
+    if max_value <= 0 or value <= 0:
+        return ""
+    units = (value / max_value) * width * 8
+    full = int(units // 8)
+    partial = int(units % 8)
+    bar = "█" * full
+    if partial > 0:
+        bar += "▏▎▍▌▋▊▉"[partial - 1]
+    return bar or "▏"
+
+
 def text_report(data, args):
     period = "LIFETIME" if args.lifetime else f"last {args.days} days"
     grand_total = data["grand"].get("total_tokens", 0)
@@ -207,12 +220,13 @@ def text_report(data, args):
 
     months = sorted(data["by_month"].keys())
     if months:
+        monthly_totals = [data["by_month"][m].get("total_tokens", 0) for m in months]
+        max_month = max(monthly_totals) if monthly_totals else 0
         print("\nBY MONTH")
-        print(f"  {'Month':<10} {'Total':>20}")
-        print(f"  {'-' * 10} {'-' * 20}")
-        for m in months:
-            print(f"  {m:<10} "
-                  f"{data['by_month'][m].get('total_tokens', 0):>20,}")
+        print(f"  {'Month':<10} {'Total':>20}   {'Trend':<40}")
+        print(f"  {'-' * 10} {'-' * 20}   {'-' * 40}")
+        for m, total in zip(months, monthly_totals):
+            print(f"  {m:<10} {total:>20,}   {hbar(total, max_month, 40)}")
 
     if args.by_project:
         sorted_projects = sorted(
