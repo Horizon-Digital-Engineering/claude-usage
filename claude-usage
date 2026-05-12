@@ -22,7 +22,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -244,6 +244,51 @@ def text_report(data, args):
     print()
 
 
+def brag_report(data, args):
+    """Compact summary using only bullet lists — survives LinkedIn /
+    proportional-font renderers that mangle aligned monospace bars."""
+    period = "lifetime" if args.lifetime else f"last {args.days} days"
+    g = data["grand"]
+    total = g.get("total_tokens", 0)
+    cache_rd = g.get("cache_read_tokens", 0)
+    cache_pct = (cache_rd / total * 100) if total > 0 else 0
+    span = 0
+    if data["earliest"] and data["latest"]:
+        span = (data["latest"] - data["earliest"]).days + 1
+
+    print()
+    print(f"Claude Code · {period}")
+    print()
+    print(f"  Total:   {total:,} tokens  ({fmt_big(total)})")
+    print(f"  Active:  {span} days")
+    print(f"  Cached:  {cache_pct:.1f}% of total served from prompt cache")
+    print()
+
+    sorted_models = sorted(
+        data["by_model"].items(),
+        key=lambda kv: kv[1].get("total_tokens", 0),
+        reverse=True,
+    )
+    if sorted_models:
+        print("Top models:")
+        for model, c in sorted_models[:5]:
+            short = model.replace("claude-", "").split("-202")[0]
+            t = c.get("total_tokens", 0)
+            print(f"  - {short:<14} {fmt_big(t)}")
+        print()
+
+    months = sorted(data["by_month"].keys())
+    if months:
+        print("By month:")
+        for m in months:
+            t = data["by_month"][m].get("total_tokens", 0)
+            print(f"  - {m}   {fmt_big(t)}")
+        print()
+
+    print("Source: github.com/Horizon-Digital-Engineering/claude-usage")
+    print()
+
+
 def json_report(data):
     out = {
         "files": data["files"],
@@ -305,8 +350,10 @@ def parse_args():
                    help="Count all entries regardless of age (overrides --days)")
     p.add_argument("--by-project", action="store_true",
                    help="Add a per-project breakdown to the text report")
-    p.add_argument("--format", choices=("text", "json", "csv"), default="text",
+    p.add_argument("--format", choices=("text", "json", "csv", "brag"), default="text",
                    help="Output format (default: text)")
+    p.add_argument("--brag", action="store_true",
+                   help="Shortcut for --format brag — LinkedIn-friendly bullet summary")
     p.add_argument("--projects-dir", type=Path,
                    default=Path.home() / ".claude" / "projects",
                    help="Override the projects directory (default: ~/.claude/projects)")
@@ -335,10 +382,13 @@ def main():
         print("No entries found in the requested window.", file=sys.stderr)
         sys.exit(2)
 
-    if args.format == "json":
+    fmt = "brag" if args.brag else args.format
+    if fmt == "json":
         json_report(data)
-    elif args.format == "csv":
+    elif fmt == "csv":
         csv_report(data)
+    elif fmt == "brag":
+        brag_report(data, args)
     else:
         text_report(data, args)
 
