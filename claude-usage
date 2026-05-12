@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""claude-usage — report Claude Code token usage from local logs.
+
+Scans ~/.claude/projects/ for .jsonl session files (which Claude Code writes
+locally during use) and aggregates token counts. Stdlib-only.
+
+Examples
+--------
+  claude-usage                          # last 365 days, text report
+  claude-usage --lifetime               # everything Claude Code has logged
+  claude-usage --days 30                # last 30 days
+  claude-usage --by-project             # add per-project breakdown
+  claude-usage --format json            # JSON to stdout
+  claude-usage --format csv > out.csv   # CSV to stdout
+"""
+
+import argparse
+import csv
+import json
+import sys
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+VERSION = "1.0.0"
+
+
+# ────────────────────────────────────────────────────────────────────────────
+# Parsing
+# ────────────────────────────────────────────────────────────────────────────
+
+def parse_timestamp(s):
+    """ISO-8601 string → tz-aware UTC datetime, or None."""
+    if not isinstance(s, str):
+        return None
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except (ValueError, TypeError):
+        return None
+
+
+def extract(entry):
+    """Pull (timestamp, model, usage) from one JSONL record. None on miss."""
+    ts = parse_timestamp(entry.get("timestamp"))
+    if ts is None:
+        return None
+    msg = entry.get("message") or {}
+    if not isinstance(msg, dict):
+        return None
+    model = msg.get("model") or entry.get("model")
+    if not model:
+        return None
+    usage = msg.get("usage")
+    if not isinstance(usage, dict):
+        return None
+
+    def n(k):
+        try:
+            return int(usage.get(k) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    inp = n("input_tokens")
+    out = n("output_tokens")
+    cc = n("cache_creation_input_tokens")
+    cr = n("cache_read_input_tokens")
+    if inp + out + cc + cr == 0:
+        return None
+
+    return ts, model, {
+        "input_tokens": inp,
+        "output_tokens": out,
+        "cache_creation_tokens": cc,
+        "cache_read_tokens": cr,
+    }
+
+
+def scan(projects_dir, cutoff):
+    """Walk every .jsonl under projects_dir, aggregate token counts."""
+    files = list(projects_dir.rglob("*.jsonl"))
+    skipped = 0
+    in_window = 0
+    earliest = latest = None
+
+    grand = defaultdict(int)
+    by_model = defaultdict(lambda: defaultdict(int))
+    by_month = defaultdict(lambda: defaultdict(int))
+    by_project = defaultdict(lambda: defaultdict(int))
+    by_day_model = defaultdict(lambda: defaultdict(int))
+
+    for path in files:
+        project = path.parent.name
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        entry = json.loads(line)
+                    except json.JSONDecodeError:
+                        skipped += 1
+                        continue
+                    parsed = extract(entry)
+                    if parsed is None:
+                        skipped += 1
+                        continue
+                    ts, model, tokens = parsed
+                    if cutoff is not None and ts < cutoff:
+                        continue
+                    in_window += 1
+                    if earliest is None or ts < earliest:
+                        earliest = ts
+                    if latest is None or ts > latest:
+                        latest = ts
+                    total = sum(tokens.values())
+                    date_str = ts.strftime("%Y-%m-%d")
+                    month_str = ts.strftime("%Y-%m")
+                    for k, v in tokens.items():
+                        grand[k] += v
+                        by_model[model][k] += v
+                        by_month[month_str][k] += v
+                        by_project[project][k] += v
+                        by_day_model[(date_str, model)][k] += v
+                    grand["total_tokens"] += total
+                    by_model[model]["total_tokens"] += total
+                    by_month[month_str]["total_tokens"] += total
+                    by_project[project]["total_tokens"] += total
+                    by_day_model[(date_str, model)]["total_tokens"] += total
+        except OSError as e:
+            print(f"  ! could not read {path}: {e}", file=sys.stderr)
+
+    return {
+        "files": len(files),
+        "in_window": in_window,
+        "skipped": skipped,
+        "earliest": earliest,
+        "latest": latest,
+        "grand": dict(grand),
+        "by_model": {k: dict(v) for k, v in by_model.items()},
+        "by_month": {k: dict(v) for k, v in by_month.items()},
+        "by_project": {k: dict(v) for k, v in by_project.items()},
+        "by_day_model": {k: dict(v) for k, v in by_day_model.items()},
+    }
+
+
+# ────────────────────────────────────────────────────────────────────────────
+# Formatting
+# ────────────────────────────────────────────────────────────────────────────
+
+def fmt_big(n):
+    """17,330,660,900 → '17.3 B'."""
+    if n >= 1_000_000_000:
+        return f"{n / 1_000_000_000:.1f} B"
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f} M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f} K"
+    return f"{n}"
+
+
+def text_report(data, args):
+    period = "LIFETIME" if args.lifetime else f"last {args.days} days"
+    grand_total = data["grand"].get("total_tokens", 0)
+
+    print()
+    print("=" * 76)
+    print(f"  Claude Code token usage · {period}")
+    if data["earliest"] and data["latest"]:
+        span = (data["latest"] - data["earliest"]).days + 1
+        print(f"  {data['earliest'].date()} → {data['latest'].date()}  "
+              f"({span} days of activity)")
+    print(f"  {grand_total:,} tokens  ({fmt_big(grand_total)})")
+    print(f"  {data['in_window']:,} entries across {data['files']:,} files  "
+          f"·  {data['skipped']:,} skipped")
+    print("=" * 76)
+
+    print("\nGRAND TOTAL")
+    g = data["grand"]
+    print(f"  Input tokens          {g.get('input_tokens', 0):>20,}")
+    print(f"  Output tokens         {g.get('output_tokens', 0):>20,}")
+    print(f"  Cache creation        {g.get('cache_creation_tokens', 0):>20,}")
+    print(f"  Cache read            {g.get('cache_read_tokens', 0):>20,}")
+    print(f"  --------------------- {'-' * 20}")
+    print(f"  Total                 {grand_total:>20,}")
+
+    sorted_models = sorted(
+        data["by_model"].items(),
+        key=lambda kv: kv[1].get("total_tokens", 0),
+        reverse=True,
+    )
+    print("\nBY MODEL")
+    print(f"  {'Model':<44} {'Input':>14} {'Output':>14} "
+          f"{'Cache cr':>14} {'Cache rd':>14} {'Total':>16}")
+    print(f"  {'-' * 44} {'-' * 14} {'-' * 14} {'-' * 14} {'-' * 14} {'-' * 16}")
+    for model, c in sorted_models:
+        print(f"  {model:<44} {c.get('input_tokens', 0):>14,} "
+              f"{c.get('output_tokens', 0):>14,} "
+              f"{c.get('cache_creation_tokens', 0):>14,} "
+              f"{c.get('cache_read_tokens', 0):>14,} "
+              f"{c.get('total_tokens', 0):>16,}")
+
+    months = sorted(data["by_month"].keys())
+    if months:
+        print("\nBY MONTH")
+        print(f"  {'Month':<10} {'Total':>20}")
+        print(f"  {'-' * 10} {'-' * 20}")
+        for m in months:
+            print(f"  {m:<10} "
+                  f"{data['by_month'][m].get('total_tokens', 0):>20,}")
+
+    if args.by_project:
+        sorted_projects = sorted(
+            data["by_project"].items(),
+            key=lambda kv: kv[1].get("total_tokens", 0),
+            reverse=True,
+        )
+        print("\nBY PROJECT (top 20)")
+        print(f"  {'Project':<58} {'Total':>20}")
+        print(f"  {'-' * 58} {'-' * 20}")
+        for proj, c in sorted_projects[:20]:
+            display = proj if len(proj) <= 58 else proj[:55] + "..."
+            print(f"  {display:<58} {c.get('total_tokens', 0):>20,}")
+
+    print()
+
+
+def json_report(data):
+    out = {
+        "files": data["files"],
+        "in_window_entries": data["in_window"],
+        "skipped_entries": data["skipped"],
+        "earliest": data["earliest"].isoformat() if data["earliest"] else None,
+        "latest": data["latest"].isoformat() if data["latest"] else None,
+        "grand_total": data["grand"],
+        "by_model": data["by_model"],
+        "by_month": data["by_month"],
+        "by_project": data["by_project"],
+    }
+    json.dump(out, sys.stdout, indent=2, sort_keys=True, default=str)
+    sys.stdout.write("\n")
+
+
+def csv_report(data):
+    fieldnames = [
+        "date", "model",
+        "input_tokens", "output_tokens",
+        "cache_creation_tokens", "cache_read_tokens",
+        "total_tokens",
+    ]
+    w = csv.DictWriter(sys.stdout, fieldnames=fieldnames)
+    w.writeheader()
+    rows = sorted(data["by_day_model"].items(), key=lambda kv: kv[0])
+    for (date_str, model), c in rows:
+        w.writerow({
+            "date": date_str,
+            "model": model,
+            "input_tokens": c.get("input_tokens", 0),
+            "output_tokens": c.get("output_tokens", 0),
+            "cache_creation_tokens": c.get("cache_creation_tokens", 0),
+            "cache_read_tokens": c.get("cache_read_tokens", 0),
+            "total_tokens": c.get("total_tokens", 0),
+        })
+
+
+# ────────────────────────────────────────────────────────────────────────────
+# CLI
+# ────────────────────────────────────────────────────────────────────────────
+
+def parse_args():
+    p = argparse.ArgumentParser(
+        prog="claude-usage",
+        description="Report Claude Code token usage from ~/.claude/projects/ logs.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Examples:\n"
+               "  claude-usage                          # last 365 days\n"
+               "  claude-usage --lifetime               # everything\n"
+               "  claude-usage --days 30                # last 30 days\n"
+               "  claude-usage --by-project             # per-project breakdown\n"
+               "  claude-usage --format json            # JSON to stdout\n"
+               "  claude-usage --format csv > out.csv   # CSV to stdout\n",
+    )
+    p.add_argument("--days", type=int, default=365, metavar="N",
+                   help="Only count entries from the last N days (default: 365)")
+    p.add_argument("--lifetime", action="store_true",
+                   help="Count all entries regardless of age (overrides --days)")
+    p.add_argument("--by-project", action="store_true",
+                   help="Add a per-project breakdown to the text report")
+    p.add_argument("--format", choices=("text", "json", "csv"), default="text",
+                   help="Output format (default: text)")
+    p.add_argument("--projects-dir", type=Path,
+                   default=Path.home() / ".claude" / "projects",
+                   help="Override the projects directory (default: ~/.claude/projects)")
+    p.add_argument("--version", action="version",
+                   version=f"claude-usage {VERSION}")
+    return p.parse_args()
+
+
+def main():
+    args = parse_args()
+
+    if not args.projects_dir.exists():
+        print(f"Error: {args.projects_dir} does not exist.", file=sys.stderr)
+        print("  This tool reads Claude Code's local session logs from that directory.",
+              file=sys.stderr)
+        print("  Run Claude Code at least once, or pass --projects-dir.",
+              file=sys.stderr)
+        sys.exit(1)
+
+    cutoff = None if args.lifetime else \
+        datetime.now(timezone.utc) - timedelta(days=args.days)
+
+    data = scan(args.projects_dir, cutoff)
+
+    if data["in_window"] == 0:
+        print("No entries found in the requested window.", file=sys.stderr)
+        sys.exit(2)
+
+    if args.format == "json":
+        json_report(data)
+    elif args.format == "csv":
+        csv_report(data)
+    else:
+        text_report(data, args)
+
+
+if __name__ == "__main__":
+    main()
